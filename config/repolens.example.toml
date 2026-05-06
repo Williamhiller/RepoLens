@@ -1,0 +1,82 @@
+[limits]
+max_response_chars = 20000
+max_snippet_lines = 80
+max_search_results = 50
+max_tree_entries = 500
+max_file_bytes = 2000000
+
+[audit]
+enabled = true
+path = "../logs/audit.jsonl"
+
+[auth]
+# Reserved for a later SSO/API-token layer. The MVP leaves this disabled.
+enabled = false
+
+[repos.serena]
+root = "/path/to/serena"
+description = "Example Python project. Use this repo for questions about implementation details, symbolic code navigation, and workflow guidance."
+guidance = "Use RepoLens for read-only inspection of this repository. Start with get_repo_context, find_files, list_dir, search_for_pattern, and symbol tools before reading snippets."
+tags = ["python", "mcp", "code-navigation", "memory-tools", "agent-workflow"]
+default_branch = "main"
+allowed_branches = ["*"]
+allow = [
+  "src/**",
+  "test/**",
+  "README.md",
+  "pyproject.toml",
+]
+deny = [
+  "**/.env",
+  "**/.env.*",
+  "**/secrets/**",
+  "**/secret/**",
+  "**/*secret*",
+  "**/*credential*",
+  "**/*password*",
+  "**/*token*",
+  "**/node_modules/**",
+  "**/vendor/**",
+  "**/.git/**",
+  "**/.serena/**",
+]
+max_snippet_lines = 80
+max_response_chars = 20000
+
+[repos.tab-manager]
+root = "/path/to/tab-manager"
+description = "Example TypeScript browser extension project with UI components, settings, and background runtime logic."
+guidance = "Use RepoLens when answering code questions about this repository's behavior, manifest permissions, UI components, settings, or runtime logic. Prefer find_files/search filters before snippets."
+tags = ["typescript", "react", "chrome-extension", "wxt", "tab-management"]
+default_branch = "main"
+allowed_branches = ["*"]
+allow = [
+  "src/**",
+  "public/**",
+  "docs/**",
+  "README.md",
+  "PRIVACY.md",
+  "privacy.html",
+  "package.json",
+  "tsconfig.json",
+  "wxt.config.ts",
+]
+deny = [
+  "**/.env",
+  "**/.env.*",
+  "**/secrets/**",
+  "**/secret/**",
+  "**/*secret*",
+  "**/*credential*",
+  "**/*password*",
+  "**/*token*",
+  "**/node_modules/**",
+  "**/output/**",
+  "**/.output/**",
+  "**/dist/**",
+  "**/.git/**",
+  "**/.serena/**",
+  "package-lock.json",
+]
+max_snippet_lines = 80
+max_response_chars = 20000

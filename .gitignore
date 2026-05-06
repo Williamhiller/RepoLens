@@ -1,0 +1,35 @@
+# Local configuration and secrets
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+config/repolens.toml
+secret/
+secrets/
+
+# Runtime output
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local tool state
+.serena/
+
+# OS/editor noise
+.DS_Store
+.idea/
+.vscode/
