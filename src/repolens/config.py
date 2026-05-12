@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 from typing import Any
 import tomllib
+import re
 
 from repolens.errors import ConfigError
 
@@ -45,10 +47,60 @@ class AuditConfig:
 
 
 @dataclass(frozen=True)
+class MemoryConfig:
+    """Server-side Markdown memory configuration."""
+
+    enabled: bool = True
+    path: Path = Path("memories")
+    writable: bool = False
+    max_chars: int = 20_000
+    read_only_patterns: tuple[re.Pattern[str], ...] = ()
+    ignored_patterns: tuple[re.Pattern[str], ...] = ()
+
+
+@dataclass(frozen=True)
 class AuthConfig:
-    """Authentication placeholder configuration."""
+    """Authentication and HTTP authorization server configuration."""
 
     enabled: bool = False
+    issuer: str | None = None
+    base_url: str | None = None
+    session_secret: str | None = None
+    signing_key: str | None = None
+    token_ttl_seconds: int = 900
+    refresh_token_ttl_seconds: int = 2_592_000
+    sqlite_path: Path = Path("data/auth.db")
+    require_https: bool = True
+    token_audience: str = "/mcp"
+    collect_fields: tuple[str, ...] = ("name", "email", "avatar_url")
+    phone_storage: Literal["disabled", "masked", "plain"] = "disabled"
+    clients: tuple["OAuthClientConfig", ...] = ()
+    feishu: "FeishuAuthConfig" = field(default_factory=lambda: FeishuAuthConfig())
+
+
+@dataclass(frozen=True)
+class FeishuAuthConfig:
+    """Feishu identity provider settings."""
+
+    enabled: bool = False
+    client_id: str | None = None
+    client_secret: str | None = None
+    authorize_url: str = "https://accounts.feishu.cn/open-apis/authen/v1/authorize"
+    token_url: str = "https://open.feishu.cn/open-apis/authen/v2/oauth/token"
+    userinfo_url: str = "https://open.feishu.cn/open-apis/authen/v1/user_info"
+    redirect_path: str = "/oauth/feishu/callback"
+    scope: tuple[str, ...] = ("contact:user.id:readonly", "contact:user.email:readonly")
+
+
+@dataclass(frozen=True)
+class OAuthClientConfig:
+    """A statically registered OAuth client."""
+
+    client_id: str
+    client_secret: str | None = None
+    name: str = ""
+    redirect_uris: tuple[str, ...] = ()
+    scopes: tuple[str, ...] = ("repolens.read",)
 
 
 @dataclass(frozen=True)
@@ -78,6 +130,7 @@ class AppConfig:
     repos: dict[str, RepoConfig]
     limits: LimitsConfig = field(default_factory=LimitsConfig)
     audit: AuditConfig = field(default_factory=AuditConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
 
     def require_repo(self, repo_name: str) -> RepoConfig:
@@ -101,13 +154,14 @@ def load_config(path: str | Path) -> AppConfig:
     base_dir = config_path.parent
     limits = _load_limits(data.get("limits", {}))
     audit = _load_audit(data.get("audit", {}), base_dir)
-    auth = _load_auth(data.get("auth", {}))
+    memory = _load_memory(data.get("memory", {}), base_dir, limits)
+    auth = _load_auth(data.get("auth", {}), base_dir)
     repos = _load_repos(data.get("repos", {}), limits, base_dir)
 
     if not repos:
         raise ConfigError("At least one repo must be configured under [repos.<name>].")
 
-    return AppConfig(repos=repos, limits=limits, audit=audit, auth=auth)
+    return AppConfig(repos=repos, limits=limits, audit=audit, memory=memory, auth=auth)
 
 
 def _load_limits(raw: dict[str, Any]) -> LimitsConfig:
@@ -128,8 +182,54 @@ def _load_audit(raw: dict[str, Any], base_dir: Path) -> AuditConfig:
     )
 
 
-def _load_auth(raw: dict[str, Any]) -> AuthConfig:
-    return AuthConfig(enabled=bool(raw.get("enabled", False)))
+def _load_memory(raw: dict[str, Any], base_dir: Path, limits: LimitsConfig) -> MemoryConfig:
+    if raw and not isinstance(raw, dict):
+        raise ConfigError("Memory config must be a table.")
+    return MemoryConfig(
+        enabled=bool(raw.get("enabled", True)),
+        path=_resolve_path(raw.get("path", "../memories"), base_dir),
+        writable=bool(raw.get("writable", False)),
+        max_chars=_int(raw, "max_chars", limits.max_response_chars),
+        read_only_patterns=_compile_patterns(_tuple(raw.get("read_only_patterns", [])), "read_only_patterns"),
+        ignored_patterns=_compile_patterns(_tuple(raw.get("ignored_patterns", [])), "ignored_patterns"),
+    )
+
+
+def _load_auth(raw: dict[str, Any], base_dir: Path) -> AuthConfig:
+    feishu_raw = raw.get("feishu", {})
+    if feishu_raw and not isinstance(feishu_raw, dict):
+        raise ConfigError("Auth config 'feishu' must be a table.")
+    collect_fields = _tuple(raw.get("collect_fields", ["name", "email", "avatar_url"]))
+    phone_storage = str(raw.get("phone_storage", "disabled")).lower()
+    if phone_storage not in {"disabled", "masked", "plain"}:
+        raise ConfigError("Auth config 'phone_storage' must be one of: disabled, masked, plain.")
+    clients = _load_auth_clients(raw.get("clients", []))
+
+    return AuthConfig(
+        enabled=bool(raw.get("enabled", False)),
+        issuer=_optional_str(raw.get("issuer")),
+        base_url=_optional_str(raw.get("base_url")),
+        session_secret=_optional_str(raw.get("session_secret")),
+        signing_key=_optional_str(raw.get("signing_key")),
+        token_ttl_seconds=_int(raw, "token_ttl_seconds", 900),
+        refresh_token_ttl_seconds=_int(raw, "refresh_token_ttl_seconds", 2_592_000),
+        sqlite_path=_resolve_path(raw.get("sqlite_path", "data/auth.db"), base_dir=base_dir),
+        require_https=bool(raw.get("require_https", True)),
+        token_audience=str(raw.get("token_audience", "/mcp")),
+        collect_fields=collect_fields,
+        phone_storage=phone_storage,
+        clients=clients,
+        feishu=FeishuAuthConfig(
+            enabled=bool(feishu_raw.get("enabled", False)),
+            client_id=_optional_str(feishu_raw.get("client_id")),
+            client_secret=_optional_str(feishu_raw.get("client_secret")),
+            authorize_url=str(feishu_raw.get("authorize_url", "https://accounts.feishu.cn/open-apis/authen/v1/authorize")),
+            token_url=str(feishu_raw.get("token_url", "https://open.feishu.cn/open-apis/authen/v2/oauth/token")),
+            userinfo_url=str(feishu_raw.get("userinfo_url", "https://open.feishu.cn/open-apis/authen/v1/user_info")),
+            redirect_path=str(feishu_raw.get("redirect_path", "/oauth/feishu/callback")),
+            scope=_tuple(feishu_raw.get("scope", ["contact:user.id:readonly", "contact:user.email:readonly"])),
+        ),
+    )
 
 
 def _load_repos(raw: dict[str, Any], limits: LimitsConfig, base_dir: Path) -> dict[str, RepoConfig]:
@@ -185,3 +285,48 @@ def _optional_int(raw: dict[str, Any], key: str, default: int) -> int | None:
     if value <= 0:
         raise ConfigError(f"Repo limit '{key}' must be positive.")
     return value
+
+
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _load_auth_clients(value: Any) -> tuple[OAuthClientConfig, ...]:
+    if not value:
+        return ()
+    if not isinstance(value, list):
+        raise ConfigError("Auth config 'clients' must be an array of tables.")
+
+    clients: list[OAuthClientConfig] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ConfigError("Each auth client must be a table.")
+        client_id = _optional_str(item.get("client_id"))
+        if not client_id:
+            raise ConfigError("Each auth client must define 'client_id'.")
+        redirect_uris = _tuple(item.get("redirect_uris", []))
+        if not redirect_uris:
+            raise ConfigError(f"Auth client '{client_id}' must define at least one redirect_uri.")
+        clients.append(
+            OAuthClientConfig(
+                client_id=client_id,
+                client_secret=_optional_str(item.get("client_secret")),
+                name=str(item.get("name", client_id)),
+                redirect_uris=redirect_uris,
+                scopes=_tuple(item.get("scopes", ["repolens.read"])),
+            )
+        )
+    return tuple(clients)
+
+
+def _compile_patterns(patterns: tuple[str, ...], key: str) -> tuple[re.Pattern[str], ...]:
+    compiled: list[re.Pattern[str]] = []
+    for pattern in patterns:
+        try:
+            compiled.append(re.compile(pattern))
+        except re.error as exc:
+            raise ConfigError(f"Invalid memory {key} pattern {pattern!r}: {exc}") from exc
+    return tuple(compiled)

@@ -9,9 +9,47 @@ max_file_bytes = 2000000
 enabled = true
 path = "../logs/audit.jsonl"
 
+[memory]
+enabled = true
+path = "../memories"
+# Keep shared server-side memories read-only for normal remote MCP users.
+writable = false
+max_chars = 20000
+# Patterns match scoped memory names such as "global/business_terms" or "serena/project_overview".
+read_only_patterns = ["global/.*"]
+ignored_patterns = ["_archive/.*", ".*/_archive/.*"]
+
 [auth]
-# Reserved for a later SSO/API-token layer. The MVP leaves this disabled.
 enabled = false
+base_url = "https://repolens.example.com"
+issuer = "https://repolens.example.com"
+session_secret = "replace-with-long-random-session-secret"
+signing_key = "replace-with-long-random-signing-key"
+sqlite_path = "../data/auth.db"
+require_https = true
+token_audience = "/mcp"
+token_ttl_seconds = 900
+refresh_token_ttl_seconds = 2592000
+collect_fields = ["name", "email", "avatar_url"]
+# disabled | masked | plain
+phone_storage = "disabled"
+
+[[auth.clients]]
+client_id = "claude-remote"
+client_secret = "replace-with-client-secret"
+name = "Claude Remote MCP"
+redirect_uris = ["https://claude.ai/api/mcp/auth_callback"]
+scopes = ["repolens.read"]
+
+[auth.feishu]
+enabled = false
+client_id = "replace-with-feishu-app-id"
+client_secret = "replace-with-feishu-app-secret"
+authorize_url = "https://accounts.feishu.cn/open-apis/authen/v1/authorize"
+token_url = "https://open.feishu.cn/open-apis/authen/v2/oauth/token"
+userinfo_url = "https://open.feishu.cn/open-apis/authen/v1/user_info"
+redirect_path = "/oauth/feishu/callback"
+scope = ["contact:user.id:readonly", "contact:user.email:readonly"]
 
 [repos.serena]
 root = "/path/to/serena"

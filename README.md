@@ -8,7 +8,7 @@ The first version intentionally keeps the platform small:
 - the agent spends the user's model tokens;
 - RepoLens only returns code that passes repository and path policy;
 - all tools are read-only;
-- authentication is reserved in configuration but disabled for the MVP.
+- authentication can be embedded for remote HTTP deployments, with RepoLens acting as both MCP resource server and OAuth authorization server.
 
 ## Tools
 
@@ -53,6 +53,17 @@ Important policy rules:
 - absolute paths and `..` traversal are rejected;
 - snippets are line-limited and response-limited;
 - obvious secret-like assignments are redacted.
+
+### Embedded HTTP Auth
+
+RepoLens can run as a single HTTP service with built-in OAuth for remote MCP clients.
+
+- Feishu is used only as the upstream identity provider.
+- RepoLens issues its own access and refresh tokens for `/mcp`.
+- By default, RepoLens stores only `name`, `email`, and `avatar_url`.
+- Phone numbers are **not stored by default**. To store them, explicitly add `phone` to `auth.collect_fields` and set `auth.phone_storage` to `masked` or `plain`.
+
+Remote OAuth clients are configured statically under `[[auth.clients]]`.
 
 ## Run
 
@@ -104,6 +115,16 @@ The remote MCP URL is:
 http://<server-host>:18765/mcp
 ```
 
+When `[auth].enabled = true`, the same process also exposes:
+
+- `/.well-known/oauth-authorization-server`
+- `/authorize`
+- `/token`
+- `/oauth/feishu/callback`
+- `/auth/info`
+
+Clients authenticate with RepoLens-issued bearer tokens for `/mcp`.
+
 Some clients still use SSE. For those clients, start:
 
 ```bash
@@ -120,8 +141,8 @@ http://<server-host>:18765/sse
 
 Remote deployment notes:
 
-- this MVP has no authentication yet, so only expose it on a trusted network or behind VPN/reverse proxy;
-- put TLS, IP allowlist, and SSO/API-token auth at the proxy layer until native auth is implemented;
+- enable HTTPS in front of RepoLens for non-local deployments;
+- Feishu login proves user identity, but RepoLens does not forward Feishu access tokens to MCP clients;
 - users can only receive code allowed by `config/repolens.toml`, but allowed code will still be sent to their Agent/model context.
 
 ## Verify

@@ -13,6 +13,7 @@ import subprocess
 from repolens.audit import AuditEvent, AuditLogger
 from repolens.config import AppConfig, RepoConfig
 from repolens.errors import ConfigError, FileTooLarge, PolicyDenied
+from repolens.memory import MemoryStore
 from repolens.policy import PolicyEngine, normalize_relative_path
 from repolens.redaction import redact_secrets
 
@@ -120,6 +121,29 @@ class ReferenceMatch:
     preview: str
 
 
+@dataclass(frozen=True)
+class GitChangedFile:
+    """A policy-visible file changed by Git."""
+
+    path: str
+    status: str
+    old_path: str | None = None
+
+
+@dataclass(frozen=True)
+class GitCommitSummary:
+    """A compact Git commit summary."""
+
+    commit: str
+    short_commit: str
+    author_name: str
+    author_email: str
+    authored_at: str
+    parents: tuple[str, ...]
+    subject: str
+    files: list[dict[str, str | None]]
+
+
 class RepositoryService:
     """Read-only service used by MCP tools."""
 
@@ -127,6 +151,7 @@ class RepositoryService:
         self.config = config
         self.policy = policy
         self.audit = audit
+        self.memory = MemoryStore(config.memory)
         self._commit_cache: dict[Path, str | None] = {}
 
     def list_repos(self, user: str | None = None) -> list[dict]:
@@ -155,7 +180,7 @@ class RepositoryService:
         payload = {
             "name": "RepoLens",
             "description": "Read-only MCP gateway for policy-controlled source code access.",
-            "read_only": True,
+            "read_only": not self.config.memory.writable,
             "repo_count": len(repos),
             "repos": repos,
             "tools": [
@@ -172,12 +197,15 @@ class RepositoryService:
                 "get_symbols_overview",
                 "find_symbol",
                 "find_references",
+                "git_inspect",
+                "memory_inspect",
             ],
             "usage": [
                 "Start here when the agent does not already know which repositories are configured.",
                 "Use repo descriptions, tags, and guidance to choose the target repo.",
                 "Call get_repo_context before detailed inspection to understand allow/deny policy and limits.",
                 "Prefer list_dir, find_files, search_code with files_only/compact, or search_for_pattern before read_snippet.",
+                "Use memory_inspect to read curated repo or business context before broad code searches.",
             ],
         }
         self.audit.record(AuditEvent(tool="get_gateway_context", user=user, metadata={"repo_count": len(repos)}))
@@ -219,8 +247,15 @@ class RepositoryService:
                     "get_symbols_overview",
                     "find_symbol",
                     "find_references",
+                    "git_inspect",
+                    "memory_inspect",
                 ],
-                "read_only": True,
+                "memory": {
+                    "enabled": self.config.memory.enabled,
+                    "writable": self.config.memory.writable,
+                    "scope": repo.name,
+                },
+                "read_only": not self.config.memory.writable,
             }
             self.audit.record(AuditEvent(tool="get_repo_context", repo=repo.name, path=".", branch=branch, user=user))
             return payload
@@ -887,6 +922,248 @@ class RepositoryService:
             self._audit_denied_or_error("find_references", repo.name, path, branch, user, exc)
             raise
 
+    def get_git_history(
+        self,
+        repo_name: str,
+        path: str = ".",
+        branch: str | None = None,
+        max_count: int | None = None,
+        user: str | None = None,
+    ) -> dict:
+        """Return policy-filtered Git history for a visible path."""
+        repo = self._repo(repo_name)
+        try:
+            authorized = self.policy.authorize(repo, path, branch=branch)
+            branch_name = branch or repo.default_branch
+            revision = _validate_git_token(branch or "HEAD", "branch")
+            limit = max_count or repo.max_search_results or self.config.limits.max_search_results
+            limit = max(1, min(int(limit), 100))
+            collect_limit = min(max(limit * 5, limit + 1), 500)
+            raw = self._git_run(
+                repo.root,
+                [
+                    "log",
+                    revision,
+                    f"--max-count={collect_limit}",
+                    "--date=iso-strict",
+                    "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%s%x1e",
+                    "--",
+                    authorized.relative_path,
+                ],
+            )
+            commits: list[GitCommitSummary] = []
+            for record in (item for item in raw.split("\x1e") if item.strip()):
+                parts = record.strip("\n").split("\x1f", 6)
+                if len(parts) != 7:
+                    continue
+                changed_files = self._git_visible_changed_files(repo, parts[0], path=authorized.relative_path, branch=branch)
+                if not changed_files:
+                    continue
+                commits.append(
+                    GitCommitSummary(
+                        commit=parts[0],
+                        short_commit=parts[1],
+                        author_name=parts[2],
+                        author_email=parts[3],
+                        authored_at=parts[4],
+                        parents=tuple(parent for parent in parts[5].split() if parent),
+                        subject=parts[6],
+                        files=[asdict(file) for file in changed_files],
+                    )
+                )
+                if len(commits) >= limit + 1:
+                    break
+
+            truncated = len(commits) > limit
+            visible_commits = commits[:limit]
+            self.audit.record(
+                AuditEvent(
+                    tool="get_git_history",
+                    repo=repo.name,
+                    path=authorized.relative_path,
+                    branch=branch,
+                    user=user,
+                    metadata={"commits": len(visible_commits), "truncated": truncated},
+                )
+            )
+            return {
+                "repo": repo.name,
+                "branch": branch_name,
+                "path": authorized.relative_path,
+                "commits": [asdict(commit) for commit in visible_commits],
+                "truncated": truncated,
+            }
+        except Exception as exc:
+            self._audit_denied_or_error("get_git_history", repo.name, path, branch, user, exc)
+            raise
+
+    def get_git_commit(
+        self,
+        repo_name: str,
+        revision: str = "HEAD",
+        branch: str | None = None,
+        user: str | None = None,
+    ) -> dict:
+        """Return metadata and policy-visible changed files for a Git commit."""
+        repo = self._repo(repo_name)
+        try:
+            self.policy.authorize(repo, ".", branch=branch)
+            branch_name = branch or repo.default_branch
+            reachable_from = branch or "HEAD"
+            commit = self._git_resolve_commit(repo.root, revision)
+            self._git_require_reachable(repo.root, commit, reachable_from)
+            raw = self._git_run(
+                repo.root,
+                ["show", "-s", "--date=iso-strict", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%B", commit],
+            )
+            parts = raw.rstrip("\n").split("\x1f", 6)
+            if len(parts) != 7:
+                raise ValueError(f"Unable to parse Git commit: {revision}")
+            changed_files = self._git_visible_changed_files(repo, commit, branch=branch)
+            payload = {
+                "repo": repo.name,
+                "branch": branch_name,
+                "commit": parts[0],
+                "short_commit": parts[1],
+                "author_name": parts[2],
+                "author_email": parts[3],
+                "authored_at": parts[4],
+                "parents": [parent for parent in parts[5].split() if parent],
+                "message": parts[6].strip(),
+                "files": [asdict(file) for file in changed_files],
+            }
+            self.audit.record(
+                AuditEvent(
+                    tool="get_git_commit",
+                    repo=repo.name,
+                    branch=branch,
+                    user=user,
+                    metadata={"revision": revision, "files": len(changed_files)},
+                )
+            )
+            return payload
+        except Exception as exc:
+            self._audit_denied_or_error("get_git_commit", repo.name, ".", branch, user, exc)
+            raise
+
+    def get_git_status(
+        self,
+        repo_name: str,
+        path: str = ".",
+        branch: str | None = None,
+        user: str | None = None,
+    ) -> dict:
+        """Return policy-filtered working tree status."""
+        repo = self._repo(repo_name)
+        try:
+            authorized = self.policy.authorize(repo, path, branch=branch)
+            branch_name = branch or repo.default_branch
+            raw = self._git_run(repo.root, ["status", "--porcelain=v1", "--untracked-files=all", "--", authorized.relative_path])
+            entries: list[GitChangedFile] = []
+            for line in raw.splitlines():
+                if len(line) < 4:
+                    continue
+                status = line[:2]
+                path_text = line[3:]
+                old_path = None
+                if " -> " in path_text:
+                    old_path, path_text = path_text.split(" -> ", 1)
+                normalized = _normalize_git_path(path_text)
+                if not normalized:
+                    continue
+                if not self.policy.is_authorized_path(repo, normalized, branch=branch):
+                    continue
+                if old_path is not None:
+                    old_path = _normalize_git_path(old_path)
+                    if old_path and not self.policy.is_authorized_path(repo, old_path, branch=branch):
+                        old_path = None
+                entries.append(GitChangedFile(path=normalized, status=status, old_path=old_path))
+
+            self.audit.record(
+                AuditEvent(
+                    tool="get_git_status",
+                    repo=repo.name,
+                    path=authorized.relative_path,
+                    branch=branch,
+                    user=user,
+                    metadata={"files": len(entries)},
+                )
+            )
+            return {
+                "repo": repo.name,
+                "branch": branch_name,
+                "path": authorized.relative_path,
+                "files": [asdict(entry) for entry in entries],
+            }
+        except Exception as exc:
+            self._audit_denied_or_error("get_git_status", repo.name, path, branch, user, exc)
+            raise
+
+    def get_git_diff(
+        self,
+        repo_name: str,
+        base: str = "HEAD",
+        target: str | None = None,
+        path: str = ".",
+        branch: str | None = None,
+        max_files: int | None = None,
+        user: str | None = None,
+    ) -> dict:
+        """Return a policy-filtered Git diff for visible files."""
+        repo = self._repo(repo_name)
+        try:
+            authorized = self.policy.authorize(repo, path, branch=branch)
+            branch_name = branch or repo.default_branch
+            reachable_from = branch or "HEAD"
+            base_commit = self._git_resolve_commit(repo.root, base)
+            self._git_require_reachable(repo.root, base_commit, reachable_from)
+            target_commit = None
+            diff_spec = base_commit
+            if target is not None:
+                target_commit = self._git_resolve_commit(repo.root, target)
+                self._git_require_reachable(repo.root, target_commit, reachable_from)
+                diff_spec = f"{base_commit}..{target_commit}"
+
+            changed_raw = self._git_run(repo.root, ["diff", "--name-only", diff_spec, "--", authorized.relative_path])
+            limit = max_files or repo.max_search_results or self.config.limits.max_search_results
+            limit = max(1, min(int(limit), 100))
+            visible_paths = [
+                normalized
+                for path_text in changed_raw.splitlines()
+                if (normalized := _normalize_git_path(path_text))
+                and self.policy.is_authorized_path(repo, normalized, branch=branch)
+            ]
+            truncated = len(visible_paths) > limit
+            visible_paths = visible_paths[:limit]
+            patch = ""
+            if visible_paths:
+                patch = self._git_run(repo.root, ["diff", diff_spec, "--", *visible_paths])
+                patch = self._limit_response(repo, redact_secrets(patch))
+
+            self.audit.record(
+                AuditEvent(
+                    tool="get_git_diff",
+                    repo=repo.name,
+                    path=authorized.relative_path,
+                    branch=branch,
+                    user=user,
+                    metadata={"base": base, "target": target, "files": len(visible_paths), "truncated": truncated},
+                )
+            )
+            return {
+                "repo": repo.name,
+                "branch": branch_name,
+                "base": base_commit,
+                "target": target_commit,
+                "path": authorized.relative_path,
+                "files": visible_paths,
+                "patch": patch,
+                "truncated": truncated,
+            }
+        except Exception as exc:
+            self._audit_denied_or_error("get_git_diff", repo.name, path, branch, user, exc)
+            raise
+
     def _repo(self, repo_name: str) -> RepoConfig:
         repo = self.config.require_repo(repo_name)
         if not repo.root.exists() or not repo.root.is_dir():
@@ -956,18 +1233,60 @@ class RepositoryService:
             return self._commit_cache[cache_key]
 
         try:
-            completed = subprocess.run(
-                ["git", "-C", str(cache_key), "rev-parse", "HEAD"],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            commit = completed.stdout.strip()
+            commit = self._git_run(cache_key, ["rev-parse", "HEAD"], timeout=2).strip()
         except Exception:
             commit = None
         self._commit_cache[cache_key] = commit
         return commit
+
+    def _git_run(self, root: Path, args: list[str], timeout: int = 5) -> str:
+        completed = subprocess.run(
+            ["git", "-C", str(root.resolve(strict=False)), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return completed.stdout
+
+    def _git_resolve_commit(self, root: Path, revision: str) -> str:
+        token = _validate_git_token(revision, "revision")
+        return self._git_run(root, ["rev-parse", "--verify", f"{token}^{{commit}}"]).strip()
+
+    def _git_require_reachable(self, root: Path, commit: str, branch: str) -> None:
+        branch_token = _validate_git_token(branch, "branch")
+        try:
+            self._git_run(root, ["merge-base", "--is-ancestor", commit, branch_token])
+        except subprocess.CalledProcessError as exc:
+            raise PolicyDenied(f"Revision '{commit}' is not reachable from allowed branch '{branch}'.") from exc
+
+    def _git_visible_changed_files(
+        self,
+        repo: RepoConfig,
+        revision: str,
+        path: str = ".",
+        branch: str | None = None,
+    ) -> list[GitChangedFile]:
+        raw = self._git_run(repo.root, ["show", "--name-status", "--format=", "--find-renames", revision, "--", path])
+        files: list[GitChangedFile] = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            status = parts[0]
+            old_path = None
+            changed_path = parts[-1] if len(parts) >= 2 else ""
+            if status.startswith(("R", "C")) and len(parts) >= 3:
+                old_path = _normalize_git_path(parts[1])
+            normalized = _normalize_git_path(changed_path)
+            if not normalized:
+                continue
+            if not self.policy.is_authorized_path(repo, normalized, branch=branch):
+                continue
+            if old_path and not self.policy.is_authorized_path(repo, old_path, branch=branch):
+                old_path = None
+            files.append(GitChangedFile(path=normalized, status=status, old_path=old_path))
+        return files
 
     def _audit_denied_or_error(
         self,
@@ -1119,6 +1438,26 @@ def _matches_file_pattern(relative_path: str, pattern: str) -> bool:
 
 def _matches_any_glob(relative_path: str, patterns: tuple[str, ...]) -> bool:
     return any(_matches_file_pattern(relative_path, pattern) for pattern in patterns)
+
+
+def _validate_git_token(value: str, label: str) -> str:
+    token = str(value or "").strip()
+    if not token:
+        raise ValueError(f"Git {label} must not be empty.")
+    if token.startswith("-"):
+        raise ValueError(f"Git {label} must not start with '-'.")
+    if any(char.isspace() for char in token):
+        raise ValueError(f"Git {label} must not contain whitespace.")
+    if any(marker in token for marker in ("..", "^", "~", ":", "\\")):
+        raise ValueError(f"Git {label} must be a single branch, tag, or commit token.")
+    return token
+
+
+def _normalize_git_path(value: str) -> str | None:
+    try:
+        return normalize_relative_path(value.strip().strip('"'))
+    except PolicyDenied:
+        return None
 
 
 def _limit_dirs_files(dirs: list[str], files: list[str], limit: int) -> tuple[list[str], list[str]]:

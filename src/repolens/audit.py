@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import json
+
+_CURRENT_AUDIT_USER: ContextVar[str | None] = ContextVar("repolens_current_audit_user", default=None)
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,15 @@ class AuditLogger:
         self.path = path
         self.enabled = enabled
 
+    @contextmanager
+    def bind_user(self, user: str | None):
+        """Temporarily bind a user id for nested audit events."""
+        token: Token[str | None] = _CURRENT_AUDIT_USER.set(user)
+        try:
+            yield
+        finally:
+            _CURRENT_AUDIT_USER.reset(token)
+
     def record(self, event: AuditEvent) -> None:
         """Write an audit event if logging is enabled."""
         if not self.enabled:
@@ -42,7 +55,7 @@ class AuditLogger:
             "repo": event.repo,
             "path": event.path,
             "branch": event.branch,
-            "user": event.user,
+            "user": _CURRENT_AUDIT_USER.get() or event.user,
             "allowed": event.allowed,
             "reason": event.reason,
             "metadata": event.metadata,
