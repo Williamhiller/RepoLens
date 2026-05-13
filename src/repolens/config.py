@@ -43,7 +43,7 @@ class AuditConfig:
     """Audit log configuration."""
 
     enabled: bool = True
-    path: Path = Path("logs/audit.jsonl")
+    path: Path = Path("logs/audit-%Y-%m-%d.jsonl")
 
 
 @dataclass(frozen=True)
@@ -175,7 +175,7 @@ def _load_limits(raw: dict[str, Any]) -> LimitsConfig:
 
 
 def _load_audit(raw: dict[str, Any], base_dir: Path) -> AuditConfig:
-    path_value = raw.get("path", "logs/audit.jsonl")
+    path_value = raw.get("path", "logs/audit-%Y-%m-%d.jsonl")
     return AuditConfig(
         enabled=bool(raw.get("enabled", True)),
         path=_resolve_path(path_value, base_dir),

@@ -48,9 +48,11 @@ class AuditLogger:
         if not self.enabled:
             return
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        target_path = self._resolve_path(now)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": now.isoformat(),
             "tool": event.tool,
             "repo": event.repo,
             "path": event.path,
@@ -60,5 +62,9 @@ class AuditLogger:
             "reason": event.reason,
             "metadata": event.metadata,
         }
-        with self.path.open("a", encoding="utf-8") as handle:
+        with target_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+    def _resolve_path(self, now: datetime) -> Path:
+        """Resolve the current log file path, expanding strftime tokens when present."""
+        return Path(now.strftime(str(self.path)))

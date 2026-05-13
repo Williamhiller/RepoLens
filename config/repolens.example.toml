@@ -7,7 +7,7 @@ max_file_bytes = 2000000
 
 [audit]
 enabled = true
-path = "../logs/audit.jsonl"
+path = "../logs/audit-%Y-%m-%d.jsonl"
 
 [memory]
 enabled = true

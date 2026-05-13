@@ -21,6 +21,7 @@ DEFAULT_CONFIG_PATH = "config/repolens.toml"
 def create_service(config_path: str | Path) -> RepositoryService:
     """Create the repository service from a config file."""
     config = load_config(resolve_config_path(config_path))
+    # `audit.path` may contain strftime tokens for per-day log rotation.
     audit = AuditLogger(config.audit.path, enabled=config.audit.enabled)
     return RepositoryService(config=config, policy=PolicyEngine(), audit=audit)
 
