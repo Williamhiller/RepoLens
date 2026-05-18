@@ -5,12 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 import argparse
+from contextlib import ExitStack
 import json
 import os
 
 from repolens.audit import AuditEvent, AuditLogger
 from repolens.config import load_config
 from repolens.policy import PolicyEngine
+from repolens.repo_refresh import RepoRefreshScheduler
 from repolens.repository import RepositoryService
 
 DEFAULT_CONFIG_ENV = "REPOLENS_CONFIG"
@@ -26,13 +28,52 @@ def create_service(config_path: str | Path) -> RepositoryService:
     return RepositoryService(config=config, policy=PolicyEngine(), audit=audit)
 
 
+def create_service_with_overrides(config_path: str | Path, *, search_backend: str | None = None) -> RepositoryService:
+    """Create a repository service with optional runtime config overrides."""
+    config = load_config(resolve_config_path(config_path))
+    if search_backend is not None and search_backend != config.search.backend:
+        config = config.__class__(
+            repos=config.repos,
+            limits=config.limits,
+            audit=config.audit,
+            memory=config.memory,
+            auth=config.auth,
+            search=config.search.__class__(
+                backend=search_backend,
+                fallback_backend=config.search.fallback_backend,
+                zoekt_base_url=config.search.zoekt_base_url,
+                zoekt_repo_prefix=config.search.zoekt_repo_prefix,
+                zoekt_result_limit=config.search.zoekt_result_limit,
+            ),
+        )
+    audit = AuditLogger(config.audit.path, enabled=config.audit.enabled)
+    return RepositoryService(config=config, policy=PolicyEngine(), audit=audit)
+
+
+def _create_refresh_scheduler(config_path: str | Path, service: RepositoryService) -> RepoRefreshScheduler:
+    from repolens.admin import AdminService
+
+    config_path = resolve_config_path(config_path)
+    admin = AdminService(config_path)
+
+    def on_refresh() -> None:
+        refreshed = create_service(config_path)
+        service.config = refreshed.config
+        service.audit = refreshed.audit
+        service.memory = refreshed.memory
+        service._commit_cache = {}
+
+    return RepoRefreshScheduler(admin, on_refresh=on_refresh)
+
+
 def create_mcp_server(
     config_path: str | Path,
     host: str = "127.0.0.1",
     port: int = 8000,
+    search_backend: str | None = None,
 ):
     """Create the MCP server with read-only tools."""
-    service = create_service(config_path)
+    service = create_service_with_overrides(config_path, search_backend=search_backend)
     return build_mcp_server(service=service, host=host, port=port)
 
 
@@ -400,18 +441,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--transport", choices=["stdio", "sse", "streamable-http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT)
+    parser.add_argument("--search-backend", choices=["ripgrep", "zoekt"], default=None)
     args = parser.parse_args(argv)
 
     if args.transport == "streamable-http":
         from repolens.http_app import create_http_app
         import uvicorn
 
-        app = create_http_app(args.config, host=args.host, port=args.port)
+        app = create_http_app(args.config, host=args.host, port=args.port, search_backend=args.search_backend)
         uvicorn.run(app, host=args.host, port=args.port)
         return
 
-    server = create_mcp_server(args.config, host=args.host, port=args.port)
-    server.run(transport=args.transport)
+    service = create_service_with_overrides(args.config, search_backend=args.search_backend)
+    scheduler = _create_refresh_scheduler(args.config, service)
+    server = build_mcp_server(service=service, host=args.host, port=args.port)
+    with ExitStack() as stack:
+        scheduler.start()
+        stack.callback(scheduler.stop)
+        server.run(transport=args.transport)
 
 
 def resolve_config_path(config_path: str | Path) -> Path:

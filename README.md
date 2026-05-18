@@ -65,6 +65,31 @@ RepoLens can run as a single HTTP service with built-in OAuth for remote MCP cli
 
 Remote OAuth clients are configured statically under `[[auth.clients]]`.
 
+### Search Backends
+
+RepoLens now supports two lexical search modes:
+
+- `ripgrep`
+  Local Python startup default. Keeps the stack simple and requires only `ripgrep`.
+- `zoekt`
+  Docker-first indexed code search mode. RepoLens queries Zoekt first and can fall back to `ripgrep`.
+
+Configured under `[search]`:
+
+```toml
+[search]
+backend = "ripgrep"         # or "zoekt"
+fallback_backend = "ripgrep"
+zoekt_base_url = "http://127.0.0.1:6070"
+```
+
+The CLI can also override the backend at runtime:
+
+```bash
+./bin/repolens-mcp --search-backend ripgrep
+./bin/repolens-mcp --search-backend zoekt
+```
+
 ## Run
 
 ### Local stdio
@@ -98,6 +123,96 @@ Example MCP client command configuration:
   }
 }
 ```
+
+### Local HTTP (Python only)
+
+This keeps the old lightweight mode and defaults to the current `ripgrep` search path:
+
+```bash
+PYTHONPATH=src python3 -m repolens.mcp_server \
+  --config config/repolens.toml \
+  --transport streamable-http \
+  --host 127.0.0.1 \
+  --port 18765
+```
+
+Or explicitly:
+
+```bash
+PYTHONPATH=src python3 -m repolens.mcp_server \
+  --config config/repolens.toml \
+  --transport streamable-http \
+  --search-backend ripgrep
+```
+
+### One-command Docker + Zoekt
+
+If you want indexed search and one-command startup, use:
+
+First prepare `.env`:
+
+```bash
+cp .env.example .env
+```
+
+Fill in:
+
+- `REPOLENS_WORKSPACE_ROOT`
+
+This host path is mounted into the containers as `/workspace`.
+
+That means Docker mode is now generic:
+
+- add repos from the admin UI
+- point them at paths under `/workspace/...`
+- example:
+  - host path: `/Users/Williamhiler/Documents/github/serena`
+  - container path: `/workspace/github/serena`
+
+Then start:
+
+```bash
+./bin/start
+```
+
+This starts:
+
+- `RepoLens` in Docker
+- `Zoekt` in Docker
+
+And uses:
+
+- `config/repolens.docker.toml`
+- `search.backend = "zoekt"`
+- `fallback_backend = "ripgrep"`
+
+The Docker path is no longer hardcoded to two demo repositories. It uses the admin-configured repo list and one shared mounted workspace root.
+
+Stop the stack with:
+
+```bash
+./bin/stop
+```
+
+After startup:
+
+- Admin: `http://127.0.0.1:18765/admin/login`
+- OAuth debug entry:
+  `http://127.0.0.1:18765/authorize?response_type=code&client_id=local-debug&redirect_uri=http%3A%2F%2F127.0.0.1%3A18765%2Fauth%2Fdebug%2Fcallback&scope=repolens.read&state=debug-1`
+- System status:
+  `http://127.0.0.1:18765/admin?panel=system`
+
+The Docker stack includes health checks for both:
+
+- RepoLens `/healthz`
+- Zoekt `/healthz`
+
+Notes for Docker mode:
+
+- `REPOLENS_WORKSPACE_ROOT` must point to a real host directory before `./bin/start` will run.
+- Repositories added from the admin UI must use container paths under `/workspace/...`.
+- The whole `config/` directory is mounted into the app container so admin changes persist back to the host.
+- Zoekt now prewarms indexes in the background so the webserver can become healthy without waiting for a full workspace scan.
 
 ### Remote HTTP
 

@@ -1,0 +1,21 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PROJECT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
+mkdir -p /app/.runtime /app/.runtime/logs /app/.runtime/zoekt /app/memories
+
+CONFIG_TARGET="/app/config/repolens.docker.toml"
+TEMPLATE="/app/config/repolens.docker.template.toml"
+
+if [ ! -f "$CONFIG_TARGET" ]; then
+  cp "$TEMPLATE" "$CONFIG_TARGET"
+fi
+
+exec python -m repolens.mcp_server \
+  --config "$CONFIG_TARGET" \
+  --transport streamable-http \
+  --host 0.0.0.0 \
+  --port 18765 \
+  --search-backend zoekt

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from base64 import b64decode, b64encode, urlsafe_b64decode, urlsafe_b64encode
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from hmac import compare_digest, new as hmac_new
 from typing import Any
@@ -92,7 +92,7 @@ class RepoLensTokenVerifier:
             return None
         from mcp.server.auth.provider import AccessToken
 
-        expires_at = datetime.fromtimestamp(claims.exp, UTC)
+        expires_at = datetime.fromtimestamp(claims.exp, timezone.utc)
         return AccessToken(
             token=token,
             client_id=claims.client_id,

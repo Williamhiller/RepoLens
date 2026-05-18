@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from sqlite3 import Connection, Row
 from typing import Iterator
@@ -14,7 +14,7 @@ from repolens.auth.models import AuthorizationCode, AuthUser, OAuthClient, Refre
 
 def utcnow() -> datetime:
     """Return the current UTC time."""
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 class AuthStore:

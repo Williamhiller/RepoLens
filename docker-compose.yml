@@ -1,0 +1,43 @@
+services:
+  repolens:
+    build:
+      context: .
+    container_name: repolens-app
+    command: ["/app/bin/docker-entrypoint"]
+    ports:
+      - "18765:18765"
+    environment:
+      PYTHONPATH: /app/src
+    volumes:
+      - ${REPOLENS_WORKSPACE_ROOT}:/workspace:rw
+      - ./.runtime:/app/.runtime
+      - ./memories:/app/memories
+      - ./config:/app/config
+    depends_on:
+      zoekt-webserver:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18765/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  zoekt-webserver:
+    image: ghcr.io/sourcegraph/zoekt:latest
+    container_name: repolens-zoekt
+    command:
+      [
+        "sh",
+        "-lc",
+        "mkdir -p /data/index && (find /workspace -type d -name .git -prune -exec dirname {} \\; 2>/dev/null | while IFS= read -r repo; do [ -n \"$$repo\" ] && zoekt-git-index -index /data/index \"$$repo\"; done) >/tmp/zoekt-preindex.log 2>&1 & exec zoekt-webserver -listen :6070 -index /data/index"
+      ]
+    ports:
+      - "6070:6070"
+    volumes:
+      - ${REPOLENS_WORKSPACE_ROOT}:/workspace:ro
+      - ./.runtime/zoekt:/data/index
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:6070/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 10

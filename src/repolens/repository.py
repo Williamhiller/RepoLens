@@ -16,6 +16,7 @@ from repolens.errors import ConfigError, FileTooLarge, PolicyDenied
 from repolens.memory import MemoryStore
 from repolens.policy import PolicyEngine, normalize_relative_path
 from repolens.redaction import redact_secrets
+from repolens.search_backend import build_search_backend
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,8 @@ class RepoSummary:
     guidance: str
     tags: tuple[str, ...]
     default_branch: str
+    auto_pull_enabled: bool
+    auto_pull_interval_minutes: int
     allowed_branches: tuple[str, ...]
     commit: str | None
 
@@ -165,6 +168,8 @@ class RepositoryService:
                     guidance=repo.guidance,
                     tags=repo.tags,
                     default_branch=repo.default_branch,
+                    auto_pull_enabled=repo.auto_pull_enabled,
+                    auto_pull_interval_minutes=repo.auto_pull_interval_minutes,
                     allowed_branches=repo.allowed_branches,
                     commit=self._git_commit(repo.root),
                 )
@@ -224,6 +229,8 @@ class RepositoryService:
                 "guidance": repo.guidance,
                 "tags": repo.tags,
                 "default_branch": repo.default_branch,
+                "auto_pull_enabled": repo.auto_pull_enabled,
+                "auto_pull_interval_minutes": repo.auto_pull_interval_minutes,
                 "branch": branch_name,
                 "allowed_branches": repo.allowed_branches,
                 "allow": repo.allow,
@@ -394,28 +401,38 @@ class RepositoryService:
 
         try:
             authorized = self.policy.authorize(repo, path, branch=branch)
-            root = authorized.absolute_path
-            files = [root] if root.is_file() else self._iter_visible_files(repo, root, branch)
             limit = max_results or repo.max_search_results or self.config.limits.max_search_results
-            collect_limit = limit + 1
             include_patterns = _normalize_globs(include_glob)
             exclude_patterns = _normalize_globs(exclude_glob)
             extensions = _normalize_extensions(file_extensions)
+            backend = self._search_backend(repo)
 
             matches: list[FileMatch] = []
-            for file_path in files:
-                rel = self._relative_to_repo(repo, file_path)
+            if authorized.absolute_path.is_file():
+                candidate_paths = [authorized.relative_path]
+                truncated = False
+            else:
+                candidate_paths, truncated = backend.list_files(
+                    root=repo.root,
+                    path=authorized.relative_path,
+                    include_glob=include_patterns,
+                    exclude_glob=exclude_patterns,
+                    file_extensions=extensions,
+                    max_results=limit + 1,
+                )
+
+            for rel in candidate_paths:
                 if not _matches_file_pattern(rel, pattern):
                     continue
-                if not self._matches_file_filters(rel, file_path, include_patterns, exclude_patterns, extensions):
+                file_path = repo.root / rel
+                if not file_path.exists() or not file_path.is_file():
                     continue
-
                 stat = file_path.stat()
                 matches.append(FileMatch(path=rel, name=file_path.name, size=stat.st_size, suffix=file_path.suffix))
-                if len(matches) >= collect_limit:
+                if len(matches) >= limit + 1:
                     break
 
-            truncated = len(matches) > limit
+            truncated = truncated or len(matches) > limit
             visible_matches = matches[:limit]
             payload: dict[str, Any] = {
                 "repo": repo.name,
@@ -553,50 +570,30 @@ class RepositoryService:
 
         try:
             authorized = self.policy.authorize(repo, path, branch=branch)
-            root = authorized.absolute_path
-            files = [root] if root.is_file() else self._iter_visible_files(repo, root, branch)
             limit = max_results or repo.max_search_results or self.config.limits.max_search_results
-            collect_limit = limit + 1
             branch_name = branch or repo.default_branch
             commit = self._git_commit(repo.root)
-            needle = query if case_sensitive else query.lower()
             include_patterns = _normalize_globs(include_glob)
             exclude_patterns = _normalize_globs(exclude_glob)
             extensions = _normalize_extensions(file_extensions)
             preview_limit = _positive_int(max_preview_chars, 500)
+            backend = self._search_backend(repo)
 
-            matches: list[SearchMatch] = []
-            matching_files: list[str] = []
-            for file_path in files:
-                if len(matches) >= collect_limit or len(matching_files) >= collect_limit:
-                    break
-                rel = self._relative_to_repo(repo, file_path)
-                if not self._matches_file_filters(rel, file_path, include_patterns, exclude_patterns, extensions):
-                    continue
-                if self._is_binary_or_too_large(repo, file_path):
-                    continue
-                for line_number, line in enumerate(file_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-                    haystack = line if case_sensitive else line.lower()
-                    if needle in haystack:
-                        if files_only:
-                            matching_files.append(rel)
-                            break
-                        matches.append(
-                            SearchMatch(
-                                repo=repo.name,
-                                branch=branch_name,
-                                commit=commit,
-                                path=rel,
-                                line=line_number,
-                                preview=redact_secrets(line.strip())[:preview_limit],
-                            )
-                        )
-                        if len(matches) >= collect_limit:
-                            break
+            result, truncated = backend.search_literal(
+                query=query,
+                root=repo.root,
+                path=authorized.relative_path,
+                case_sensitive=case_sensitive,
+                include_glob=include_patterns,
+                exclude_glob=exclude_patterns,
+                file_extensions=extensions,
+                max_results=limit,
+                max_preview_chars=preview_limit,
+                files_only=files_only,
+            )
 
             if files_only:
-                truncated = len(matching_files) > limit
-                visible_files = matching_files[:limit]
+                visible_files = result
                 self.audit.record(
                     AuditEvent(
                         tool="search_code",
@@ -616,8 +613,10 @@ class RepositoryService:
                     "truncated": truncated,
                 }
 
-            truncated = len(matches) > limit
-            visible_matches = matches[:limit]
+            visible_matches = [
+                SearchMatch(repo=repo.name, branch=branch_name, commit=commit, path=match.path, line=match.line, preview=match.text)
+                for match in result
+            ]
             self.audit.record(
                 AuditEvent(
                     tool="search_code",
@@ -657,54 +656,29 @@ class RepositoryService:
 
         try:
             authorized = self.policy.authorize(repo, path, branch=branch)
-            root = authorized.absolute_path
-            files = [root] if root.is_file() else self._iter_visible_files(repo, root, branch)
             limit = max_results or repo.max_search_results or self.config.limits.max_search_results
-            collect_limit = limit + 1
             branch_name = branch or repo.default_branch
             commit = self._git_commit(repo.root)
-            flags = 0 if case_sensitive else re.IGNORECASE
-            regex = re.compile(pattern, flags)
             include_patterns = _normalize_globs(include_glob)
             exclude_patterns = _normalize_globs(exclude_glob)
             extensions = _normalize_extensions(file_extensions)
             preview_limit = _positive_int(max_preview_chars, 500)
             before = max(0, int(context_lines_before))
             after = max(0, int(context_lines_after))
-
-            file_matches: dict[str, list[PatternMatchLine]] = {}
-            total_matches = 0
-            for file_path in files:
-                if total_matches >= collect_limit:
-                    break
-                rel = self._relative_to_repo(repo, file_path)
-                if not self._matches_file_filters(rel, file_path, include_patterns, exclude_patterns, extensions):
-                    continue
-                if self._is_binary_or_too_large(repo, file_path):
-                    continue
-
-                lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                matched_context_lines: dict[int, PatternMatchLine] = {}
-                for index, line in enumerate(lines):
-                    if regex.search(line):
-                        total_matches += 1
-                        for context_index in range(max(0, index - before), min(len(lines), index + after + 1)):
-                            matched_context_lines[context_index] = PatternMatchLine(
-                                line=context_index + 1,
-                                text=redact_secrets(lines[context_index].strip())[:preview_limit],
-                            )
-                        if total_matches >= collect_limit:
-                            break
-                if matched_context_lines:
-                    file_matches[rel] = [matched_context_lines[index] for index in sorted(matched_context_lines)]
-
-            truncated = total_matches > limit
-            payload_matches = {
-                rel: [asdict(line) for line in lines]
-                for rel, lines in file_matches.items()
-            }
-            if truncated:
-                payload_matches = _limit_pattern_payload(payload_matches, limit)
+            backend = self._search_backend(repo)
+            payload_matches, truncated, matched_count = backend.search_pattern(
+                pattern=pattern,
+                root=repo.root,
+                path=authorized.relative_path,
+                case_sensitive=case_sensitive,
+                include_glob=include_patterns,
+                exclude_glob=exclude_patterns,
+                file_extensions=extensions,
+                max_results=limit,
+                max_preview_chars=preview_limit,
+                context_lines_before=before,
+                context_lines_after=after,
+            )
 
             self.audit.record(
                 AuditEvent(
@@ -713,7 +687,7 @@ class RepositoryService:
                     path=authorized.relative_path,
                     branch=branch,
                     user=user,
-                    metadata={"pattern": pattern, "matches": min(total_matches, limit), "truncated": truncated},
+                    metadata={"pattern": pattern, "matches": matched_count, "truncated": truncated},
                 )
             )
             if compact:
@@ -802,8 +776,6 @@ class RepositoryService:
         repo = self._repo(repo_name)
         try:
             authorized = self.policy.authorize(repo, path, branch=branch)
-            root = authorized.absolute_path
-            files = [root] if root.is_file() else self._iter_visible_files(repo, root, branch)
             limit = max_results or repo.max_search_results or self.config.limits.max_search_results
             collect_limit = limit + 1
             branch_name = branch or repo.default_branch
@@ -811,16 +783,29 @@ class RepositoryService:
             include_patterns = _normalize_globs(include_glob)
             exclude_patterns = _normalize_globs(exclude_glob)
             extensions = _normalize_extensions(file_extensions)
+            backend = self._search_backend(repo)
+
+            if authorized.absolute_path.is_file():
+                candidate_paths = [authorized.relative_path]
+            else:
+                candidate_paths, _ = backend.list_files(
+                    root=repo.root,
+                    path=authorized.relative_path,
+                    include_glob=include_patterns,
+                    exclude_glob=exclude_patterns,
+                    file_extensions=extensions,
+                    max_results=max(limit * 20, 200),
+                )
 
             matches: list[SymbolMatch] = []
             query = name.lower()
-            for file_path in files:
+            for rel in candidate_paths:
                 if len(matches) >= collect_limit:
                     break
-                if self._is_binary_or_too_large(repo, file_path):
+                file_path = repo.root / rel
+                if not file_path.exists() or not file_path.is_file():
                     continue
-                rel = self._relative_to_repo(repo, file_path)
-                if not self._matches_file_filters(rel, file_path, include_patterns, exclude_patterns, extensions):
+                if self._is_binary_or_too_large(repo, file_path):
                     continue
                 text = file_path.read_text(encoding="utf-8", errors="replace")
                 for symbol in _extract_symbols(repo.name, branch_name, commit, rel, text, file_path.suffix.lower()):
@@ -868,45 +853,29 @@ class RepositoryService:
 
         try:
             authorized = self.policy.authorize(repo, path, branch=branch)
-            root = authorized.absolute_path
-            files = [root] if root.is_file() else self._iter_visible_files(repo, root, branch)
             limit = max_results or repo.max_search_results or self.config.limits.max_search_results
-            collect_limit = limit + 1
             branch_name = branch or repo.default_branch
             commit = self._git_commit(repo.root)
             include_patterns = _normalize_globs(include_glob)
             exclude_patterns = _normalize_globs(exclude_glob)
             extensions = _normalize_extensions(file_extensions)
             preview_limit = _positive_int(max_preview_chars, 500)
-            flags = 0 if case_sensitive else re.IGNORECASE
-            pattern = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])", flags)
-
-            matches: list[ReferenceMatch] = []
-            for file_path in files:
-                if len(matches) >= collect_limit:
-                    break
-                if self._is_binary_or_too_large(repo, file_path):
-                    continue
-                rel = self._relative_to_repo(repo, file_path)
-                if not self._matches_file_filters(rel, file_path, include_patterns, exclude_patterns, extensions):
-                    continue
-                for line_number, line in enumerate(file_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-                    if pattern.search(line):
-                        matches.append(
-                            ReferenceMatch(
-                                repo=repo.name,
-                                branch=branch_name,
-                                commit=commit,
-                                path=rel,
-                                line=line_number,
-                                preview=redact_secrets(line.strip())[:preview_limit],
-                            )
-                        )
-                        if len(matches) >= collect_limit:
-                            break
-
-            truncated = len(matches) > limit
-            visible_matches = matches[:limit]
+            backend = self._search_backend(repo)
+            result, truncated = backend.search_identifier(
+                name=name,
+                root=repo.root,
+                path=authorized.relative_path,
+                case_sensitive=case_sensitive,
+                include_glob=include_patterns,
+                exclude_glob=exclude_patterns,
+                file_extensions=extensions,
+                max_results=limit,
+                max_preview_chars=preview_limit,
+            )
+            visible_matches = [
+                ReferenceMatch(repo=repo.name, branch=branch_name, commit=commit, path=match.path, line=match.line, preview=match.text)
+                for match in result
+            ]
             self.audit.record(
                 AuditEvent(
                     tool="find_references",
@@ -1248,6 +1217,9 @@ class RepositoryService:
             timeout=timeout,
         )
         return completed.stdout
+
+    def _search_backend(self, repo: RepoConfig):
+        return build_search_backend(repo, self.config)
 
     def _git_resolve_commit(self, root: Path, revision: str) -> str:
         token = _validate_git_token(revision, "revision")

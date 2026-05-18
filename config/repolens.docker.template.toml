@@ -1,0 +1,48 @@
+[limits]
+max_response_chars = 20000
+max_snippet_lines = 80
+max_search_results = 50
+max_tree_entries = 500
+max_file_bytes = 2000000
+
+[audit]
+enabled = true
+path = "/app/.runtime/logs/audit-%Y-%m-%d.jsonl"
+
+[memory]
+enabled = true
+path = "/app/memories"
+writable = false
+max_chars = 20000
+read_only_patterns = ["global/.*"]
+ignored_patterns = ["_archive/.*", ".*/_archive/.*"]
+
+[auth]
+enabled = true
+base_url = "http://127.0.0.1:18765"
+issuer = "http://127.0.0.1:18765"
+session_secret = "docker-local-session-secret"
+signing_key = "docker-local-signing-secret"
+sqlite_path = "/app/.runtime/auth.db"
+require_https = false
+
+[[auth.clients]]
+client_id = "local-debug"
+client_secret = "local-debug-secret"
+name = "Local OAuth Debug"
+redirect_uris = ["http://127.0.0.1:18765/auth/debug/callback"]
+scopes = ["repolens.read"]
+
+[search]
+backend = "zoekt"
+fallback_backend = "ripgrep"
+zoekt_base_url = "http://zoekt-webserver:6070"
+zoekt_index_dir = "/app/.runtime/zoekt"
+zoekt_repo_prefix = ""
+zoekt_result_limit = 200
+
+[admin]
+
+[[admin.users]]
+name = "Demo User"
+phone = "13800138000"

@@ -51,6 +51,15 @@ userinfo_url = "https://open.feishu.cn/open-apis/authen/v1/user_info"
 redirect_path = "/oauth/feishu/callback"
 scope = ["contact:user.id:readonly", "contact:user.email:readonly"]
 
+[search]
+# Local Python startup defaults to ripgrep. Docker/Zoekt deployments can switch this to "zoekt".
+backend = "ripgrep"
+# When Zoekt is unavailable, fall back to ripgrep or disable fallback entirely.
+fallback_backend = "ripgrep"
+zoekt_base_url = "http://zoekt-webserver:6070"
+zoekt_repo_prefix = ""
+zoekt_result_limit = 200
+
 [repos.serena]
 root = "/path/to/serena"
 description = "Example Python project. Use this repo for questions about implementation details, symbolic code navigation, and workflow guidance."

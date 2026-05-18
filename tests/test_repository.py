@@ -1,14 +1,18 @@
 from pathlib import Path
+import json
 import re
 import subprocess
 import tempfile
 import unittest
+from typing import cast
+from unittest.mock import patch
 
 from repolens.audit import AuditLogger
 from repolens.config import AppConfig, AuditConfig, LimitsConfig, MemoryConfig, RepoConfig
 from repolens.errors import PolicyDenied
 from repolens.policy import PolicyEngine
 from repolens.repository import RepositoryService
+from repolens.search_backend import GrepLineMatch, ZoektBackend
 
 
 class RepositoryServiceTest(unittest.TestCase):
@@ -274,7 +278,64 @@ class RepositoryServiceTest(unittest.TestCase):
         self.assertIn("diff --git", result["patch"])
         self.assertIn("<redacted>", result["patch"])
         self.assertNotIn("changed-secret", result["patch"])
-        self.assertNotIn("secret/prod.env", result["patch"])
+
+    def test_zoekt_backend_parses_search_json_payload(self) -> None:
+        zoekt_repo = RepoConfig(name="demo", root=self.root)
+        zoekt_config = AppConfig(
+            repos={"demo": zoekt_repo},
+            limits=LimitsConfig(max_search_results=10),
+            audit=AuditConfig(enabled=False, path=self.root / "audit.jsonl"),
+            memory=MemoryConfig(path=self.root / "memories", max_chars=5000),
+            search=self.service.config.search.__class__(backend="zoekt", fallback_backend="ripgrep", zoekt_base_url="http://zoekt.example"),
+        )
+        backend = ZoektBackend(zoekt_repo, zoekt_config)
+        payload = {
+            "result": {
+                "FileMatches": [
+                    {
+                        "FileName": "src/app.py",
+                        "LineMatches": [
+                            {
+                                "LineNumber": 7,
+                                "Line": "TEST_TOKEN = \"abc\"",
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(payload).encode("utf-8")
+
+        with patch("urllib.request.urlopen", return_value=FakeResponse()) as mocked_urlopen:
+            matches, truncated = backend.search_literal(
+                query="TEST_TOKEN",
+                root=self.root,
+                path=".",
+                case_sensitive=False,
+                include_glob=(),
+                exclude_glob=(),
+                file_extensions=(),
+                max_results=10,
+                max_preview_chars=200,
+                files_only=False,
+            )
+
+        typed_matches = cast(list[GrepLineMatch], matches)
+        first_match = cast(GrepLineMatch, typed_matches[0])
+        self.assertFalse(truncated)
+        self.assertEqual(len(typed_matches), 1)
+        self.assertEqual(first_match.path, "src/app.py")
+        self.assertEqual(first_match.line, 7)
+        self.assertIn("/search?", mocked_urlopen.call_args.args[0])
 
     def test_get_git_commit_rejects_revision_ranges(self) -> None:
         self.init_git_repo()

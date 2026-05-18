@@ -1,0 +1,43 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PROJECT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
+cd "$PROJECT_ROOT"
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "docker is required for ./bin/start" >&2
+  exit 1
+fi
+
+mkdir -p .runtime .runtime/zoekt memories
+
+if [ ! -f .env ]; then
+  cp .env.example .env
+  echo "Created .env from .env.example. Set REPOLENS_WORKSPACE_ROOT to a real host directory before re-running ./bin/start." >&2
+  exit 1
+fi
+
+REPOLENS_WORKSPACE_ROOT="$(grep '^REPOLENS_WORKSPACE_ROOT=' .env | cut -d= -f2- || true)"
+if [ -z "$REPOLENS_WORKSPACE_ROOT" ]; then
+  echo "REPOLENS_WORKSPACE_ROOT is required in .env." >&2
+  exit 1
+fi
+
+case "$REPOLENS_WORKSPACE_ROOT" in
+  \#*)
+    echo "REPOLENS_WORKSPACE_ROOT must point to a real host directory, not a commented placeholder." >&2
+    exit 1
+    ;;
+esac
+
+if [ ! -d "$REPOLENS_WORKSPACE_ROOT" ]; then
+  echo "REPOLENS_WORKSPACE_ROOT does not exist or is not a directory: $REPOLENS_WORKSPACE_ROOT" >&2
+  exit 1
+fi
+
+docker compose up -d --build
+
+echo "RepoLens admin: http://127.0.0.1:18765/admin/login"
+echo "RepoLens user auth: http://127.0.0.1:18765/authorize?response_type=code&client_id=local-debug&redirect_uri=http%3A%2F%2F127.0.0.1%3A18765%2Fauth%2Fdebug%2Fcallback&scope=repolens.read&state=debug-1"

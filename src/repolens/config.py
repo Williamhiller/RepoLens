@@ -104,6 +104,18 @@ class OAuthClientConfig:
 
 
 @dataclass(frozen=True)
+class SearchConfig:
+    """Search backend configuration."""
+
+    backend: Literal["ripgrep", "zoekt"] = "ripgrep"
+    fallback_backend: Literal["ripgrep", "disabled"] = "ripgrep"
+    zoekt_base_url: str | None = None
+    zoekt_index_dir: Path | None = None
+    zoekt_repo_prefix: str = ""
+    zoekt_result_limit: int = 200
+
+
+@dataclass(frozen=True)
 class RepoConfig:
     """Repository access policy and local checkout metadata."""
 
@@ -113,6 +125,8 @@ class RepoConfig:
     guidance: str = ""
     tags: tuple[str, ...] = ()
     default_branch: str = "main"
+    auto_pull_enabled: bool = True
+    auto_pull_interval_minutes: int = 60
     allowed_branches: tuple[str, ...] = ("*",)
     allow: tuple[str, ...] = ("**",)
     deny: tuple[str, ...] = DEFAULT_DENY_PATTERNS
@@ -132,6 +146,7 @@ class AppConfig:
     audit: AuditConfig = field(default_factory=AuditConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
+    search: SearchConfig = field(default_factory=SearchConfig)
 
     def require_repo(self, repo_name: str) -> RepoConfig:
         """Return a configured repository or raise a configuration error."""
@@ -156,12 +171,10 @@ def load_config(path: str | Path) -> AppConfig:
     audit = _load_audit(data.get("audit", {}), base_dir)
     memory = _load_memory(data.get("memory", {}), base_dir, limits)
     auth = _load_auth(data.get("auth", {}), base_dir)
+    search = _load_search(data.get("search", {}), base_dir)
     repos = _load_repos(data.get("repos", {}), limits, base_dir)
 
-    if not repos:
-        raise ConfigError("At least one repo must be configured under [repos.<name>].")
-
-    return AppConfig(repos=repos, limits=limits, audit=audit, memory=memory, auth=auth)
+    return AppConfig(repos=repos, limits=limits, audit=audit, memory=memory, auth=auth, search=search)
 
 
 def _load_limits(raw: dict[str, Any]) -> LimitsConfig:
@@ -232,6 +245,28 @@ def _load_auth(raw: dict[str, Any], base_dir: Path) -> AuthConfig:
     )
 
 
+def _load_search(raw: dict[str, Any], base_dir: Path) -> SearchConfig:
+    if raw and not isinstance(raw, dict):
+        raise ConfigError("Search config must be a table.")
+    backend = str(raw.get("backend", "ripgrep")).strip().lower()
+    if backend not in {"ripgrep", "zoekt"}:
+        raise ConfigError("Search config 'backend' must be one of: ripgrep, zoekt.")
+    fallback_backend = str(raw.get("fallback_backend", "ripgrep")).strip().lower()
+    if fallback_backend not in {"ripgrep", "disabled"}:
+        raise ConfigError("Search config 'fallback_backend' must be one of: ripgrep, disabled.")
+    result_limit = int(raw.get("zoekt_result_limit", 200))
+    if result_limit <= 0:
+        raise ConfigError("Search config 'zoekt_result_limit' must be positive.")
+    return SearchConfig(
+        backend=backend,
+        fallback_backend=fallback_backend,
+        zoekt_base_url=_optional_str(raw.get("zoekt_base_url")),
+        zoekt_index_dir=_resolve_path(raw.get("zoekt_index_dir", "data/zoekt-index"), base_dir) if "zoekt_index_dir" in raw else None,
+        zoekt_repo_prefix=str(raw.get("zoekt_repo_prefix", "")),
+        zoekt_result_limit=result_limit,
+    )
+
+
 def _load_repos(raw: dict[str, Any], limits: LimitsConfig, base_dir: Path) -> dict[str, RepoConfig]:
     repos: dict[str, RepoConfig] = {}
     for name, repo_raw in raw.items():
@@ -247,6 +282,8 @@ def _load_repos(raw: dict[str, Any], limits: LimitsConfig, base_dir: Path) -> di
             guidance=str(repo_raw.get("guidance", "")),
             tags=_tuple(repo_raw.get("tags", [])),
             default_branch=str(repo_raw.get("default_branch", "main")),
+            auto_pull_enabled=bool(repo_raw.get("auto_pull_enabled", True)),
+            auto_pull_interval_minutes=_repo_interval_minutes(repo_raw.get("auto_pull_interval_minutes", 60)),
             allowed_branches=_tuple(repo_raw.get("allowed_branches", ["*"])),
             allow=_tuple(repo_raw.get("allow", ["**"])),
             deny=_tuple(repo_raw.get("deny", list(DEFAULT_DENY_PATTERNS))),
@@ -285,6 +322,13 @@ def _optional_int(raw: dict[str, Any], key: str, default: int) -> int | None:
     if value <= 0:
         raise ConfigError(f"Repo limit '{key}' must be positive.")
     return value
+
+
+def _repo_interval_minutes(value: Any) -> int:
+    minutes = int(value)
+    if minutes <= 0:
+        raise ConfigError("Repo config 'auto_pull_interval_minutes' must be positive.")
+    return minutes
 
 
 def _optional_str(value: Any) -> str | None:

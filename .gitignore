@@ -1,17 +1,23 @@
 # Local configuration and secrets
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 *.p12
 *.pfx
 config/repolens.toml
+config/repolens.docker.toml
+config/auth.db
+config/*.bakdir/
 secret/
 secrets/
 
 # Runtime output
 logs/
 *.log
+.runtime/
+memories/
 
 # Python
 __pycache__/
